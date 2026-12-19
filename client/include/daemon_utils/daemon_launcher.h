@@ -1,6 +1,8 @@
 #pragma once
 
 #include <string>
+#include <vector>
+#include <sys/types.h>
 #include <simpleipc/client/service_client_impl.h>
 
 namespace daemon_utils {

@@ -1,12 +1,27 @@
 #include <daemon_utils/daemon_launcher.h>
 
 #include <cstdio>
-#include <unistd.h>
-#include <sys/stat.h>
 #include <FileUtil.h>
 #include <log.h>
 
-#if defined(__APPLE__) || defined(__FreeBSD__)
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <chrono>
+#include <thread>
+#include <stdexcept>
+#else
+#include <unistd.h>
+#include <sys/stat.h>
+#endif
+
+#if defined(_WIN32)
+#elif defined(__APPLE__) || defined(__FreeBSD__)
 #include <chrono>
 #include <sys/types.h>
 #include <sys/event.h>
@@ -23,6 +38,96 @@
 #endif
 
 using namespace daemon_utils;
+
+#ifdef _WIN32
+
+static std::string quote_argument(std::string const& a) {
+    if (!a.empty() && a.find_first_of(" \t\n\v\"") == std::string::npos)
+        return a;
+    std::string r = "\"";
+    size_t backslashes = 0;
+    for (char c : a) {
+        if (c == '\\') {
+            backslashes++;
+            continue;
+        }
+        if (c == '"') {
+            r.append(backslashes * 2 + 1, '\\');
+            r += '"';
+        } else {
+            r.append(backslashes, '\\');
+            r += c;
+        }
+        backslashes = 0;
+    }
+    r.append(backslashes * 2, '\\');
+    r += '"';
+    return r;
+}
+
+static bool path_exists(std::string const& path) {
+    return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+pid_t daemon_launcher::start() {
+    std::string cwd = get_cwd();
+    std::vector<std::string> args = get_arguments();
+    if (args.empty())
+        throw std::runtime_error("no daemon arguments");
+    std::string cmd;
+    for (auto const& a : args) {
+        if (!cmd.empty())
+            cmd += ' ';
+        cmd += quote_argument(a);
+    }
+    STARTUPINFOA si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    DWORD attrs = GetFileAttributesA(cwd.c_str());
+    bool cwd_ok = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
+    Log::trace("DaemonLauncher", "Starting daemon: %s", args[0].c_str());
+    if (!CreateProcessA(nullptr, &cmd[0], nullptr, nullptr, FALSE, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW, nullptr,
+                        cwd_ok ? cwd.c_str() : nullptr, &si, &pi)) {
+        Log::error("DaemonLauncher", "CreateProcess error %lu", (unsigned long) GetLastError());
+        throw std::runtime_error("CreateProcess failed");
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (pid_t) pi.dwProcessId;
+}
+
+void daemon_launcher::open(simpleipc::client::service_client_impl& impl) {
+    if (path_exists(service_path)) {
+        try {
+            impl.open(service_path);
+            return;
+        } catch (std::exception& e) {
+            Log::info("DaemonLauncher", "Daemon file exists, but we could not open it (%s); "
+                    "starting the service anyways", e.what());
+        }
+    }
+
+    FileUtil::mkdirRecursive(FileUtil::getParent(service_path));
+    pid_t proc = start();
+    HANDLE ph = OpenProcess(SYNCHRONIZE, FALSE, (DWORD) proc);
+
+    auto wait_until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < wait_until) {
+        if (path_exists(service_path))
+            break;
+        if (ph != nullptr && WaitForSingleObject(ph, 0) == WAIT_OBJECT_0)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (ph != nullptr)
+        CloseHandle(ph);
+
+    impl.open(service_path);
+}
+
+#else
 
 pid_t daemon_launcher::start() {
     std::string cwd = get_cwd();
@@ -192,3 +297,4 @@ void daemon_launcher::open(simpleipc::client::service_client_impl& impl) {
 
     impl.open(service_path);
 }
+#endif
